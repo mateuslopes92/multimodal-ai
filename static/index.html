@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask an Image</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #181b22; --border: #2a2f3a; --text: #e8eaf0;
+    --muted: #9aa3b2; --accent: #d97757; --accent-2: #f0a37f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { margin: 0 0 4px; font-size: 28px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .label { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  #drop { border: 2px dashed var(--border); border-radius: 10px; min-height: 300px; display: flex;
+          align-items: center; justify-content: center; text-align: center; cursor: pointer;
+          color: var(--muted); position: relative; overflow: hidden; }
+  #drop.over { border-color: var(--accent); }
+  #drop img, #drop video { max-width: 100%; max-height: 420px; display: block; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  button { background: #232836; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+           padding: 8px 12px; font: inherit; font-size: 14px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a0f0a; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: wait; }
+  textarea { width: 100%; min-height: 80px; resize: vertical; background: #11141a; color: var(--text);
+             border: 1px solid var(--border); border-radius: 8px; padding: 10px; font: inherit; }
+  #answer { white-space: pre-wrap; min-height: 160px; }
+  #meta { color: var(--muted); font-size: 13px; margin-top: 10px; }
+  .err { color: #ff8a8a; }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--muted);
+             border-top-color: var(--accent-2); border-radius: 50%; animation: spin 0.8s linear infinite;
+             vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Ask an Image</h1>
+  <p class="sub">Image + text in → text out. A vision-language model (Claude) reads the picture and answers your question.</p>
+
+  <div class="grid">
+    <section class="panel">
+      <div class="label">1 · Image</div>
+      <div id="drop">
+        <span id="hint">Drop an image here, click to choose,<br>or paste a screenshot (⌘V)</span>
+      </div>
+      <input type="file" id="file" accept="image/*" hidden>
+      <div class="row">
+        <button id="camBtn">Use webcam</button>
+        <button id="snapBtn" hidden>Take photo</button>
+        <button id="clearBtn">Clear</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="label">2 · Question</div>
+      <textarea id="q" placeholder="Ask anything about the image…">Describe this image.</textarea>
+      <div class="row" id="presets">
+        <button data-q="Describe this image.">Describe</button>
+        <button data-q="Extract all the text you can read in this image, preserving the layout.">Read text (OCR)</button>
+        <button data-q="Explain this chart or diagram: what does it show, and what is the main takeaway?">Explain chart</button>
+        <button data-q="Extract the key information from this image as JSON. Reply with only the JSON.">To JSON</button>
+        <button data-q="Review this UI screenshot: list usability or accessibility issues and suggest fixes.">Review UI</button>
+      </div>
+      <div class="row"><button class="primary" id="askBtn">Ask Claude →</button></div>
+
+      <div class="label" style="margin-top:20px">3 · Answer</div>
+      <div id="answer" class="panel" style="background:#11141a"></div>
+      <div id="meta"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const drop = $("drop"), file = $("file"), answer = $("answer"), meta = $("meta");
+  let image = null;      // { b64, type }
+  let stream = null;     // webcam MediaStream
+
+  // Downscale big images in the browser (long edge ≤ 1568px) and send as JPEG.
+  // Smaller image = fewer tokens = faster + cheaper, with no loss in answer quality.
+  function loadFromBlob(blob) {
+    const img = new Image();
+    img.onload = () => { setImage(img); URL.revokeObjectURL(img.src); };
+    img.src = URL.createObjectURL(blob);
+  }
+  function setImage(source) {
+    const w = source.videoWidth || source.naturalWidth, h = source.videoHeight || source.naturalHeight;
+    const scale = Math.min(1, 1568 / Math.max(w, h));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(w * scale); canvas.height = Math.round(h * scale);
+    canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
+    image = { b64: dataUrl.split(",")[1], type: "image/jpeg" };
+    stopCam();
+    drop.innerHTML = `<img src="${dataUrl}" alt="selected image">`;
+  }
+
+  drop.onclick = () => { if (!stream) file.click(); };
+  file.onchange = () => file.files[0] && loadFromBlob(file.files[0]);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = (e) => {
+    e.preventDefault(); drop.classList.remove("over");
+    const f = [...e.dataTransfer.files].find((f) => f.type.startsWith("image/"));
+    if (f) loadFromBlob(f);
+  };
+  document.addEventListener("paste", (e) => {
+    const item = [...e.clipboardData.items].find((i) => i.type.startsWith("image/"));
+    if (item) { e.preventDefault(); loadFromBlob(item.getAsFile()); }
+  });
+
+  // Webcam: live preview, then grab one frame as the image.
+  $("camBtn").onclick = async () => {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      drop.innerHTML = "<video autoplay playsinline></video>";
+      drop.querySelector("video").srcObject = stream;
+      $("snapBtn").hidden = false;
+    } catch (err) { answer.textContent = "Webcam unavailable: " + err.message; }
+  };
+  $("snapBtn").onclick = () => { const v = drop.querySelector("video"); if (v) setImage(v); };
+  function stopCam() {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    stream = null; $("snapBtn").hidden = true;
+  }
+  $("clearBtn").onclick = () => {
+    stopCam(); image = null; answer.textContent = ""; meta.textContent = "";
+    drop.innerHTML = '<span>Drop an image here, click to choose,<br>or paste a screenshot (⌘V)</span>';
+  };
+
+  document.querySelectorAll("#presets button").forEach((b) => b.onclick = () => { $("q").value = b.dataset.q; });
+
+  $("askBtn").onclick = async () => {
+    if (!image) { answer.innerHTML = '<span class="err">Add an image first.</span>'; return; }
+    $("askBtn").disabled = true; meta.textContent = "";
+    answer.innerHTML = '<span class="spinner"></span>Looking at the image…';
+    try {
+      const res = await fetch("/api/ask", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: image.b64, media_type: image.type, question: $("q").value }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      answer.textContent = data.answer;
+      meta.textContent = `${data.model} · ${data.seconds}s · ${data.input_tokens} input tokens (image + text) · ${data.output_tokens} output tokens`;
+    } catch (err) {
+      answer.innerHTML = ""; const s = document.createElement("span"); s.className = "err"; s.textContent = err.message; answer.appendChild(s);
+    } finally { $("askBtn").disabled = false; }
+  };
+</script>
+</body>
+</html>
